@@ -119,8 +119,33 @@ class Eval {
 	public function setValue( expr : String, value : String ) {
 		var v = eval(value);
 		if( v == null ) return null;
-		setPtr(ref(expr),v);
+		setAddress(refAddress(expr), v);
 		return v;
+	}
+
+	// Sets what `addr` holds to `value`: in memory, or for a local the JIT keeps in a register of the stopped frame, in that
+	// register of the stopped thread.
+	public function setAddress( addr : VarAddress, value : Value ) : Void {
+		switch( addr ) {
+		case AAddr(ptr, t):
+			setPtr({ ptr : ptr, t : t }, value);
+		case ANative(r, t):
+			if( r.isFpu() )
+				throw "Can't set a value kept in " + nativeRegName(r);
+			value = castTo(value, t);
+			// a 32-bit write leaves the upper half of a 64-bit register zero, as the code that keeps it there does
+			var bits = switch( [t, value.v] ) {
+			case [HI32, VInt(i)]: Pointer.make(i, 0);
+			case [HBool, VBool(flag)]: Pointer.make(flag ? 1 : 0, 0);
+			default: t.isPtr() ? getPtr(value) : null;
+			}
+			if( bits == null )
+				throw "Don't know how to set " + t.toString();
+			if( !api.writeRegister(currentThread, hld.Api.Register.makeCpu(r.toInt()), bits) )
+				throw "Can't write " + nativeRegName(r);
+		default:
+			throw "Can't set this value";
+		}
 	}
 
 	public function setPtr( ref : { ptr : Pointer, t : HLType }, value : Value ) : Void {
@@ -186,11 +211,22 @@ class Eval {
 		return false;
 	}
 
+	// The memory what `exprSrc` names is kept in.
 	public function ref( exprSrc : String ) : Debugger.Address {
 		if( exprSrc == null || exprSrc == "" )
 			return null;
+		switch( refAddress(exprSrc) ) {
+		case AAddr(ptr, t):
+			return { ptr : ptr, t : t };
+		default:
+			throw "Can't reference " + exprSrc;
+		}
+	}
+
+	// Where what `exprSrc` (a name or a field) is kept: memory, or a register in the stopped frame.
+	public function refAddress( exprSrc : String ) : VarAddress {
 		var expr = try parser.parseString(exprSrc) catch( e : hscript.Expr.Error ) throw hscript.Printer.errorToString(e);
-		var addr = switch( expr ) {
+		return switch( expr ) {
 		case EField(obj, f):
 			var v = evalExpr(obj);
 			readFieldAddress(v, f);
@@ -198,12 +234,6 @@ class Eval {
 			getVarAddress(i);
 		default:
 			throw "Can't get ref for " + hscript.Printer.toString(expr);
-		}
-		switch( addr ) {
-		case AAddr(ptr, t):
-			return { ptr : ptr, t : t };
-		default:
-			throw "Can't reference " + exprSrc;
 		}
 	}
 

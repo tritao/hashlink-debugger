@@ -1541,17 +1541,24 @@ class HLAdapter extends DebugSession {
 
 	override function setVariableRequest(response:SetVariableResponse, args:SetVariableArguments) {
 		try {
-			var ptr = getVarAddress(args.variablesReference, args.name);
-			if( ptr == null ) throw "Can't get address for "+args.name;
-			var value = dbg.eval.eval(args.value);
-			if( value != null ) {
-				dbg.eval.setPtr(ptr, value);
-				response.body = makeVar(args.name, value);
+			var value = switch( varsValues.get(args.variablesReference) ) {
+			case VScope(k):
+				// a local can be kept in a register as well as in memory
+				dbg.currentStackFrame = k;
+				dbg.setValue(args.name, args.value);
+			default:
+				var ptr = getVarAddress(args.variablesReference, args.name);
+				if( ptr == null ) throw "Can't get address for "+args.name;
+				var value = dbg.eval.eval(args.value);
+				if( value != null ) dbg.eval.setPtr(ptr, value);
+				value;
 			}
+			if( value == null ) throw "Can't evaluate " + args.value;
+			response.body = makeVar(args.name, value);
+			sendResponse(response);
 		} catch( e : Dynamic ) {
-			errorMessage(""+e);
+			errorMessageAndResponse(cast response, ""+e);
 		}
-		sendResponse(response);
 	}
 
 	override function setFunctionBreakPointsRequest(response:SetFunctionBreakpointsResponse, args:SetFunctionBreakpointsArguments) {

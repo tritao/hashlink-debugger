@@ -166,7 +166,6 @@ class Debugger {
 	}
 
 	public function connect( host : String, port : Int, onResult : Bool -> Void ) {
-		var initialResultPending = false;
 		function done(input:haxe.io.BytesInput) {
 			jit = new JitInfo();
 			if( !jit.read(input, module) ) {
@@ -175,13 +174,10 @@ class Debugger {
 				return;
 			}
 			module.init(jit.align);
-			if( jit.protocolVersion == 3 ) {
+			if( jit.protocolVersion == 3 )
 				DebugTrace.write("debugger", "hld3_connected", { modules : 1 + jit.debugModules.length });
-				debugProtocolStarted = true;
-				initialResultPending = true;
-				#if hxnodejs sock.write("A") #else sock.output.writeByte("A".code) #end;
-			} else
-				onResult(true);
+			// The target stays held (--debug-wait) until the first run: attaching and setting breakpoints come first.
+			onResult(true);
 		}
 
 		#if hxnodejs
@@ -222,12 +218,10 @@ class Debugger {
 						mappingRequestPending = false;
 						if( revisionNotificationPending ) applyRevisionMappings() else rebindBreakpoints();
 						if( onDebugMappingsChanged != null ) onDebugMappingsChanged();
-						if( initialResultPending ) { initialResultPending = false; onResult(true); }
 					} else if( marker == "ACK3" ) {
+						// confirms the A of the first run, which released the target
 						DebugTrace.write("debugger", "ack3_received");
-						if( !initialResultPending ) throw "Unexpected ACK3";
-						initialResultPending = false;
-						onResult(true);
+						if( !debugProtocolStarted ) throw "Unexpected ACK3";
 					} else if( marker == "BRK3" ) {
 						var count = input.readInt32();
 						if( pendingRebinds == null || count != pendingRebinds.length ) throw "Invalid BRK3 response";
@@ -320,8 +314,8 @@ class Debugger {
 			close();
 		else if( !debugProtocolStarted ) {
 			debugProtocolStarted = true;
-			// A starts an HLD3 target without taking a redundant live snapshot.
-			// Later snapshots are revision-driven and publication-synchronized.
+			// A releases an HLD3 target held by --debug-wait, once it is attached and its breakpoints are set.
+			// Snapshots are revision-driven and publication-synchronized.
 			#if hxnodejs sock.write("A") #else sock.output.writeByte("A".code) #end;
 		}
 		if( stoppedThread != null )
@@ -660,6 +654,10 @@ class Debugger {
 			}
 		}
 		stoppedThread = cmd.tid;
+
+		// an exited process has no threads or stack left to read
+		if( cmd.r == Exit )
+			return Exit;
 
 		// Do not overwrite stack on evalCall
 		if( onEvalCall )
@@ -1515,7 +1513,7 @@ class Debugger {
 				if( found ) { installed = true; continue; }
 				var codePos = owner.getCodePos(b.ifun, b.pos);
 				var old = getAsm(codePos);
-				setAsm(codePos, INT3);
+				insertBreak(codePos);
 				breakPoints.push({ fid : b.ifun, pos : b.pos, oldByte : old, codePos : codePos, condition : condition, jit : owner, module : owner.module, stableId : owner.module.getStableFunctionId(b.ifun) });
 				DebugTrace.write("debugger", "breakpoint_installed", { file : file, line : breaks.line, functionId : b.ifun, opcode : b.pos, address : codePos.toString(), oldByte : old });
 				installed = true;
@@ -1553,7 +1551,7 @@ class Debugger {
 				continue;
 			}
 			var old = getAsm(codePos);
-			setAsm(codePos, INT3);
+			insertBreak(codePos);
 			breakPoints.push({ fid : candidate.ifun, pos : 0, oldByte : old, codePos : codePos, condition : condition, jit : owner, module : owner.module, stableId : candidate.stableId, functionBreakpoint : true });
 			DebugTrace.write("debugger", "function_breakpoint_installed", { name : candidate.name, functionId : candidate.ifun, address : codePos.toString(), oldByte : old });
 			installed = true;
@@ -1561,6 +1559,16 @@ class Debugger {
 		if( !installed && sourceConflict )
 			return { verified : false, message : 'Function "$name" conflicts with a source breakpoint at its entry' };
 		return installed ? { verified : true, message : null } : { verified : false, message : 'Function "$name" has no executable debug mapping' };
+	}
+
+	// Writes a breakpoint at `codePos`; where the stopped thread resumes, it is written once that instruction has run, as on
+	// a breakpoint hit: breakpoints set again while stopped on one would otherwise stop there a second time.
+	function insertBreak( codePos : Pointer ) {
+		if( stoppedThread != null && getCodePos(stoppedThread) == codePos ) {
+			singleStep(stoppedThread);
+			nextStep = codePos;
+		} else
+			setAsm(codePos, INT3);
 	}
 
 	public function clearFunctionBreakpoints() {

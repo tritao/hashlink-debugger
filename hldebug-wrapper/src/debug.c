@@ -26,7 +26,9 @@
 #	include <sys/user.h>
 #	include <signal.h>
 #	include <errno.h>
-#	include <unistd.h> // usleep
+#	include <unistd.h> // usleep, pread, pwrite
+#	include <fcntl.h>
+#	include <stdio.h>
 #	define USE_PTRACE
 #endif
 
@@ -65,6 +67,46 @@ static void CleanHandles() {
 }
 #endif
 
+#ifdef USE_PTRACE
+// The tracee's memory, through /proc/<pid>/mem: its tracer may read and write it (code pages included) whichever of its
+// threads is stopped, where PTRACE_PEEKDATA and PTRACE_POKEDATA need the thread they name to be. One descriptor is kept for
+// the process being debugged.
+static int mem_fd = -1, mem_pid = -1;
+
+static int process_memory( int pid ) {
+	if( mem_pid != pid ) {
+		char path[64];
+		if( mem_fd >= 0 ) close(mem_fd);
+		snprintf(path, sizeof(path), "/proc/%d/mem", pid);
+		mem_fd = open(path, O_RDWR | O_CLOEXEC);
+		mem_pid = mem_fd >= 0 ? pid : -1;
+	}
+	return mem_fd;
+}
+
+// Whether this process started `pid`, read from its /proc stat (a zombie keeps one): "pid (comm) state ppid ...".
+static bool is_parent_of( int pid ) {
+	char path[64], buf[512];
+	snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if( fd < 0 ) return false;
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if( n <= 0 ) return false;
+	buf[n] = 0;
+	char *end = strrchr(buf, ')');
+	int ppid = 0;
+	return end != NULL && sscanf(end + 1, " %*c %d", &ppid) == 1 && ppid == getpid();
+}
+
+static void close_process_memory( int pid ) {
+	if( mem_fd < 0 || mem_pid != pid ) return;
+	close(mem_fd);
+	mem_fd = -1;
+	mem_pid = -1;
+}
+#endif
+
 HL_API bool hl_debug_start( int pid ) {
 #	if defined(HL_WIN)
 	last_pid = -1;
@@ -72,11 +114,13 @@ HL_API bool hl_debug_start( int pid ) {
 #	elif defined(MAC_DEBUG)
 	return mdbg_session_attach(pid);
 #	elif defined(USE_PTRACE)
+	close_process_memory(mem_pid); // a process ended without a stop, whose pid may now be this one's
 	return ptrace(PTRACE_ATTACH,pid,0,0) >= 0;
 #	else
 	return false;
 #	endif
 }
+
 
 HL_API bool hl_debug_stop( int pid ) {
 #	if defined(HL_WIN)
@@ -86,6 +130,7 @@ HL_API bool hl_debug_stop( int pid ) {
 #	elif defined(MAC_DEBUG)
 	return mdbg_session_detach(pid);
 #	elif defined(USE_PTRACE)
+	close_process_memory(pid);
 	kill(pid, SIGTRAP); // DETACH needs ptrace-stop
 	return ptrace(PTRACE_DETACH,pid,0,0) >= 0;
 #	else
@@ -111,19 +156,15 @@ HL_API bool hl_debug_read( int pid, vbyte *addr, vbyte *buffer, int size ) {
 #	elif defined(MAC_DEBUG)
 	return mdbg_read_memory(pid, addr, buffer, size);
 #	elif defined(USE_PTRACE)
-	while( size ) {
-		long v = ptrace(PTRACE_PEEKDATA,pid,addr,0);
-		if( size >= sizeof(long) )
-			*(long*)buffer = v;
-		else {
-			memcpy(buffer,&v,size);
-			break;
-		}
-		addr += sizeof(long);
-		size -= sizeof(long);
-		buffer += sizeof(long);
+	int fd = process_memory(pid);
+	while( fd >= 0 && size > 0 ) {
+		ssize_t n = pread(fd, buffer, size, (off_t)(int_val)addr);
+		if( n <= 0 ) return false;
+		addr += n;
+		buffer += n;
+		size -= (int)n;
 	}
-	return true;
+	return fd >= 0;
 #	else
 	return false;
 #	endif
@@ -135,20 +176,15 @@ HL_API bool hl_debug_write( int pid, vbyte *addr, vbyte *buffer, int size ) {
 #	elif defined(MAC_DEBUG)
 	return mdbg_write_memory(pid, addr, buffer, size);
 #	elif defined(USE_PTRACE)
-	while( size ) {
-		int sz = size >= sizeof(long) ? sizeof(long) : size;
-		long v = *(long*)buffer;
-		if( sz != sizeof(long) ) {
-			long cur = ptrace(PTRACE_PEEKDATA,pid,addr);
-			memcpy((char*)&v+sz,(char*)&cur+sz,sizeof(long)-sz);
-		}
-		if( ptrace(PTRACE_POKEDATA,pid,addr,v) < 0 )
-			return false;
-		addr += sz;
-		size -= sz;
-		buffer += sz;
+	int fd = process_memory(pid);
+	while( fd >= 0 && size > 0 ) {
+		ssize_t n = pwrite(fd, buffer, size, (off_t)(int_val)addr);
+		if( n <= 0 ) return false;
+		addr += n;
+		buffer += n;
+		size -= (int)n;
 	}
-	return true;
+	return fd >= 0;
 #	else
 	return false;
 #	endif
@@ -289,6 +325,20 @@ HL_API int hl_debug_wait( int pid, int *thread, int timeout ) {
 	// Without it, waitpid can miss many stop event;
 	// With it, and more we wait, less we miss stop event.
 	usleep(100 * 1000);
+	// An exit is looked at without collecting it: the debugger that started the process (an adapter is its parent) must
+	// leave the status to whoever waits for its child. A tracer that is not the parent collects it, which is what lets the
+	// parent hear of the exit.
+	siginfo_t info;
+	info.si_pid = 0;
+	if( waitid(P_PID, pid, &info, WEXITED | WSTOPPED | WNOHANG | WNOWAIT) == -1 ) {
+		*thread = pid;
+		return errno == ECHILD ? 0 : -1;
+	}
+	if( info.si_pid == pid && (info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) ) {
+		if( !is_parent_of(pid) ) waitpid(pid, &status, WNOHANG);
+		*thread = pid;
+		return 0;
+	}
 	int ret = waitpid(pid, &status, WNOHANG);
 	if( ret == -1 && errno == ECHILD ) {
 		*thread = pid;
