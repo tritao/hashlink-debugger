@@ -28,6 +28,10 @@
 #	include <errno.h>
 #	include <unistd.h> // pread, pwrite
 #	include <time.h>
+#	include <dirent.h>
+#	include <stdlib.h>
+#	include <string.h>
+#	include <sys/syscall.h>
 #	include <fcntl.h>
 #	include <stdio.h>
 #	define USE_PTRACE
@@ -69,14 +73,62 @@ static void CleanHandles() {
 #endif
 
 #ifdef USE_PTRACE
-// The process being debugged. Its memory is read and written through /proc/<pid>/mem: a tracer may use it (code pages
-// included) whichever of its threads is stopped, where PTRACE_PEEKDATA and PTRACE_POKEDATA need the thread they name to
-// be. `child` says whether this process is its parent, which decides who collects its exit status.
+// The process being debugged, every thread of it traced. A stop of one thread stops the others before it is reported
+// (as a debug event stops a whole process on Windows), so the debugger can read any thread's registers and stack, and
+// resuming lets them all go on. Threads it starts are traced from their first instruction (PTRACE_O_TRACECLONE).
+//
+// Its memory is read and written through /proc/<pid>/mem, which a tracer may use (code pages included) whichever of its
+// threads is stopped. `child` says whether this process is its parent, which decides who collects its exit status.
+typedef struct {
+	int tid;
+	bool stopped;        // in a ptrace stop collected here
+	bool stop_requested; // a SIGSTOP sent to stop it with the others, or of its attach or start, is yet to arrive
+	int event;           // what hl_debug_wait is yet to report of its stop, or -1
+	int signal;          // a signal for the program, delivered when the thread goes on, or 0
+} traced_thread;
+
 static struct {
 	int pid;
 	int mem;
 	bool child;
-} tracee = { -1, -1, false };
+	traced_thread *threads;
+	int count;
+	int capacity;
+} tracee = { -1, -1, false, NULL, 0, 0 };
+
+static void forget_tracee() {
+	if( tracee.mem >= 0 ) close(tracee.mem);
+	free(tracee.threads);
+	tracee.pid = -1;
+	tracee.mem = -1;
+	tracee.child = false;
+	tracee.threads = NULL;
+	tracee.count = tracee.capacity = 0;
+}
+
+static traced_thread *find_thread( int tid ) {
+	for( int i = 0; i < tracee.count; i++ )
+		if( tracee.threads[i].tid == tid ) return &tracee.threads[i];
+	return NULL;
+}
+
+// A thread just traced: stopped by the SIGSTOP of its attach or start, yet to arrive.
+static void add_thread( int tid ) {
+	if( tracee.count == tracee.capacity ) {
+		tracee.capacity = tracee.capacity == 0 ? 8 : tracee.capacity * 2;
+		tracee.threads = (traced_thread*)realloc(tracee.threads, tracee.capacity * sizeof(traced_thread));
+	}
+	traced_thread *t = &tracee.threads[tracee.count++];
+	t->tid = tid;
+	t->stopped = false;
+	t->stop_requested = true;
+	t->event = -1;
+	t->signal = 0;
+}
+
+static void remove_thread( traced_thread *t ) {
+	*t = tracee.threads[--tracee.count];
+}
 
 // The parent of `pid`, from its /proc stat (a zombie keeps one): "pid (comm) state ppid ...".
 static int parent_of( int pid ) {
@@ -94,13 +146,6 @@ static int parent_of( int pid ) {
 	return ppid;
 }
 
-static void forget_tracee() {
-	if( tracee.mem >= 0 ) close(tracee.mem);
-	tracee.pid = -1;
-	tracee.mem = -1;
-	tracee.child = false;
-}
-
 static int process_memory( int pid ) {
 	return tracee.pid == pid ? tracee.mem : -1;
 }
@@ -111,33 +156,239 @@ static long elapsed_ms( struct timespec *since ) {
 	return (now.tv_sec - since->tv_sec) * 1000 + (now.tv_nsec - since->tv_nsec) / 1000000;
 }
 
-// One look at the tracee's state: what hl_debug_wait returns, -1 when nothing happened. An exit is looked at with WNOWAIT
+static void sleep_ms() {
+	struct timespec pause = { 0, 1000000 };
+	nanosleep(&pause, NULL);
+}
+
+// Whether the process has ended: the leader's exit, reported once every other thread is gone, is looked at with WNOWAIT
 // and collected only by a tracer that is not the parent, which is what lets the parent hear of it; a parent leaves the
-// status to its own wait for its child. (A parent's own waits see the stops too: the VS Code adapter, whose Node waits
-// for its children, starts its target through a supervisor so that it is not the parent.)
-static int poll_tracee( int pid, int *thread ) {
+// status to its own wait for its child. (A parent's own waits see the stops too: the VS Code adapter, whose Node waits for
+// its children, starts its target through a supervisor so that it is not the parent.)
+static bool process_ended() {
 	siginfo_t info;
 	info.si_pid = 0;
-	*thread = pid;
-	if( waitid(P_PID, pid, &info, WEXITED | WSTOPPED | WNOHANG | WNOWAIT) == -1 )
-		return errno == ECHILD ? 0 : -1;
-	if( info.si_pid != pid )
-		return -1;
-	if( info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED ) {
+	if( waitid(P_PID, tracee.pid, &info, WEXITED | WNOHANG | WNOWAIT) == -1 )
+		return errno == ECHILD;
+	if( info.si_pid != tracee.pid || (info.si_code != CLD_EXITED && info.si_code != CLD_KILLED && info.si_code != CLD_DUMPED) )
+		return false;
+	if( !tracee.child ) {
 		int status;
-		if( !(tracee.pid == pid && tracee.child) ) waitpid(pid, &status, WNOHANG);
-		return 0;
+		waitpid(tracee.pid, &status, WNOHANG);
 	}
-	int status;
-	if( waitpid(pid, &status, WNOHANG) != pid || !WIFSTOPPED(status) )
-		return -1;
+	return true;
+}
+
+// Collects a stop of `t`: 1 with its waitpid status, 0 when it has none, -1 when the thread is gone. Stops and exits are
+// asked for together, as a wait for stops alone fails (ECHILD) on a thread that has exited. A thread's exit is collected;
+// the leader's, reported once every other thread is gone, is only looked at and left to process_ended.
+static int collect_stop( traced_thread *t, int *status ) {
+	bool leader = t->tid == tracee.pid;
+	siginfo_t info;
+	info.si_pid = 0;
+	if( waitid(P_PID, t->tid, &info, WSTOPPED | WEXITED | WNOHANG | __WALL | (leader ? WNOWAIT : 0)) == -1 )
+		return errno == EINTR ? 0 : -1;
+	if( info.si_pid != t->tid )
+		return 0;
+	if( info.si_code != CLD_TRAPPED && info.si_code != CLD_STOPPED )
+		return leader ? 0 : -1;
+	if( leader && waitid(P_PID, t->tid, &info, WSTOPPED | WNOHANG | __WALL) == -1 )
+		return errno == EINTR ? 0 : -1;
+	// a ptrace stop's si_status is the status waitpid would shift left by 8 (the signal, and an event above it)
+	*status = (info.si_status << 8) | 0x7f;
+	t->stopped = true;
+	return 1;
+}
+
+static void rewind_trap( int tid ) {
+	struct user_regs_struct regs;
+	if( ptrace(PTRACE_GETREGS, tid, 0, &regs) < 0 ) return;
+#	ifdef HL_64
+	regs.rip--;
+#	else
+	regs.eip--;
+#	endif
+	ptrace(PTRACE_SETREGS, tid, 0, &regs);
+}
+
+// What a stop of `t` is for the debugger: the hl_debug_wait result to report, or -1 when it is none of its business (its
+// own SIGSTOP, a thread starting, a signal for the program), recorded so that `t` goes on correctly. `discard` is for a
+// thread stopped while another's stop is reported: a breakpoint it ran into is rewound to run into it again, and a fault
+// is left to happen again, rather than kept to report later.
+static int stop_event( traced_thread *t, int status, bool discard ) {
 	int sig = WSTOPSIG(status);
-	if( sig == SIGSTOP || sig == SIGTRAP )
+	if( (status >> 16) == PTRACE_EVENT_CLONE ) {
+		unsigned long started = 0;
+		if( ptrace(PTRACE_GETEVENTMSG, t->tid, 0, &started) >= 0 && find_thread((int)started) == NULL )
+			add_thread((int)started);
+		return -1;
+	}
+	if( sig == SIGSTOP && t->stop_requested ) {
+		t->stop_requested = false;
+		return -1;
+	}
+	if( sig == SIGTRAP || sig == SIGSTOP ) {
+		if( discard ) {
+			siginfo_t info;
+			if( sig == SIGTRAP && ptrace(PTRACE_GETSIGINFO, t->tid, 0, &info) >= 0 && info.si_code == SI_KERNEL ) {
+				rewind_trap(t->tid);
+				return -1;
+			}
+			t->event = 1;
+			return -1;
+		}
 		return 1;
-	if( sig == SIGSEGV )
+	}
+	if( sig == SIGSEGV ) {
+		if( discard ) return -1;
+		t->signal = sig;
 		return 3;
-	// a signal for the program itself: delivered, and it goes on
-	return ptrace(PTRACE_CONT, pid, 0, (void*)(int_val)sig) >= 0 ? 4 : 3;
+	}
+	t->signal = sig;
+	return -1;
+}
+
+// Stops every thread but `except`, collecting their stops; a thread started meanwhile is stopped too.
+static void stop_others( traced_thread *except ) {
+	int except_tid = except == NULL ? -1 : except->tid;
+	for( int i = 0; i < tracee.count; i++ ) {
+		traced_thread *t = &tracee.threads[i];
+		if( t->tid != except_tid && !t->stopped && !t->stop_requested ) {
+			syscall(SYS_tgkill, tracee.pid, t->tid, SIGSTOP);
+			t->stop_requested = true;
+		}
+	}
+	bool running = true;
+	while( running ) {
+		running = false;
+		for( int i = 0; i < tracee.count; i++ ) {
+			traced_thread *t = &tracee.threads[i];
+			if( t->tid == except_tid || t->stopped ) continue;
+			int status, r = collect_stop(t, &status);
+			if( r < 0 ) {
+				remove_thread(t);
+				i--;
+				continue;
+			}
+			if( r > 0 ) {
+				stop_event(t, status, true);
+				// a thread it started is yet to stop
+				running = true;
+				continue;
+			}
+			if( t->tid == tracee.pid && process_ended() ) return;
+			running = true;
+		}
+		if( running ) sleep_ms();
+	}
+}
+
+static bool resume_thread( traced_thread *t ) {
+	int sig = t->signal;
+	t->signal = 0;
+	t->stopped = false;
+	return ptrace(PTRACE_CONT, t->tid, 0, (void*)(int_val)sig) >= 0;
+}
+
+// Traces every thread of `pid` and stops them all; the leader's attach stop is the first event reported. The listing is
+// read again until it names no thread not yet traced, as a thread may start one before it is traced itself.
+static bool tracee_attach( int pid ) {
+	forget_tracee(); // a process ended without a stop, whose pid may now be this one's
+	tracee.pid = pid;
+	tracee.child = parent_of(pid) == getpid();
+	char path[64];
+	snprintf(path, sizeof(path), "/proc/%d/task", pid);
+	bool more = true;
+	while( more ) {
+		more = false;
+		DIR *tasks = opendir(path);
+		if( tasks == NULL ) break;
+		struct dirent *entry;
+		while( (entry = readdir(tasks)) != NULL ) {
+			int tid = atoi(entry->d_name);
+			if( tid <= 0 || find_thread(tid) != NULL ) continue;
+			if( ptrace(PTRACE_ATTACH, tid, 0, 0) < 0 ) continue; // a thread that has ended
+			add_thread(tid);
+			more = true;
+		}
+		closedir(tasks);
+		stop_others(NULL);
+		for( int i = 0; i < tracee.count; i++ )
+			ptrace(PTRACE_SETOPTIONS, tracee.threads[i].tid, 0, (void*)PTRACE_O_TRACECLONE);
+	}
+	traced_thread *leader = find_thread(pid);
+	if( leader == NULL ) {
+		for( int i = 0; i < tracee.count; i++ ) ptrace(PTRACE_DETACH, tracee.threads[i].tid, 0, 0);
+		forget_tracee();
+		return false;
+	}
+	leader->event = 1;
+	snprintf(path, sizeof(path), "/proc/%d/mem", pid);
+	tracee.mem = open(path, O_RDWR | O_CLOEXEC);
+	return true;
+}
+
+static bool tracee_detach( int pid ) {
+	if( tracee.pid != pid ) return false;
+	stop_others(NULL);
+	bool ok = true;
+	for( int i = 0; i < tracee.count; i++ ) {
+		traced_thread *t = &tracee.threads[i];
+		if( ptrace(PTRACE_DETACH, t->tid, 0, (void*)(int_val)t->signal) < 0 ) ok = false;
+	}
+	forget_tracee();
+	return ok;
+}
+
+// One look at the process: what hl_debug_wait returns, -1 when nothing happened.
+static int tracee_poll( int pid, int *thread ) {
+	*thread = pid;
+	if( tracee.pid != pid ) return 0;
+	for( int i = 0; i < tracee.count; i++ ) {
+		traced_thread *t = &tracee.threads[i];
+		if( t->event >= 0 ) {
+			int event = t->event;
+			t->event = -1;
+			*thread = t->tid;
+			return event;
+		}
+	}
+	if( process_ended() ) return 0;
+	for( int i = 0; i < tracee.count; i++ ) {
+		traced_thread *t = &tracee.threads[i];
+		if( t->stopped ) continue;
+		int status, r = collect_stop(t, &status);
+		if( r < 0 ) {
+			remove_thread(t);
+			i--;
+			continue;
+		}
+		if( r == 0 ) continue;
+		int event = stop_event(t, status, false);
+		if( event < 0 ) {
+			resume_thread(t);
+			continue;
+		}
+		int tid = t->tid;
+		stop_others(t);
+		*thread = tid;
+		return event;
+	}
+	return -1;
+}
+
+// Lets every thread go on, unless one has a stop to report first, which the next wait reports with the threads still
+// stopped.
+static bool tracee_resume( int pid ) {
+	if( tracee.pid != pid ) return false;
+	for( int i = 0; i < tracee.count; i++ )
+		if( tracee.threads[i].event >= 0 ) return true;
+	bool ok = true;
+	for( int i = 0; i < tracee.count; i++ ) {
+		traced_thread *t = &tracee.threads[i];
+		if( t->stopped && !resume_thread(t) && t->tid == pid ) ok = false;
+	}
+	return ok;
 }
 #endif
 
@@ -148,15 +399,7 @@ HL_API bool hl_debug_start( int pid ) {
 #	elif defined(MAC_DEBUG)
 	return mdbg_session_attach(pid);
 #	elif defined(USE_PTRACE)
-	forget_tracee(); // a process ended without a stop, whose pid may now be this one's
-	if( ptrace(PTRACE_ATTACH,pid,0,0) < 0 )
-		return false;
-	char path[64];
-	snprintf(path, sizeof(path), "/proc/%d/mem", pid);
-	tracee.pid = pid;
-	tracee.mem = open(path, O_RDWR | O_CLOEXEC);
-	tracee.child = parent_of(pid) == getpid();
-	return true;
+	return tracee_attach(pid);
 #	else
 	return false;
 #	endif
@@ -171,9 +414,7 @@ HL_API bool hl_debug_stop( int pid ) {
 #	elif defined(MAC_DEBUG)
 	return mdbg_session_detach(pid);
 #	elif defined(USE_PTRACE)
-	if( tracee.pid == pid ) forget_tracee();
-	kill(pid, SIGTRAP); // DETACH needs ptrace-stop
-	return ptrace(PTRACE_DETACH,pid,0,0) >= 0;
+	return tracee_detach(pid);
 #	else
 	return false;
 #	endif
@@ -365,11 +606,10 @@ HL_API int hl_debug_wait( int pid, int *thread, int timeout ) {
 	struct timespec since;
 	clock_gettime(CLOCK_MONOTONIC, &since);
 	while( true ) {
-		int r = poll_tracee(pid, thread);
+		int r = tracee_poll(pid, thread);
 		if( r != -1 || elapsed_ms(&since) >= timeout )
 			return r;
-		struct timespec pause = { 0, 1000000 };
-		nanosleep(&pause, NULL);
+		sleep_ms();
 	}
 #	else
 	return 0;
@@ -382,7 +622,7 @@ HL_API bool hl_debug_resume( int pid, int thread ) {
 #	elif defined(MAC_DEBUG)
 	return mdbg_session_resume(pid);
 #	elif defined(USE_PTRACE)
-	return ptrace(PTRACE_CONT,pid,0,0) >= 0;
+	return tracee_resume(pid);
 #	else
 	return false;
 #	endif
