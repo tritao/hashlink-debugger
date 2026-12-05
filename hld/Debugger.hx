@@ -94,6 +94,8 @@ class Debugger {
 
 	var breakPoints : Array<{ fid : Int, pos : Int, codePos : Pointer, oldByte : Int, condition : String, ?jit : JitInfo, ?module : Module, ?stableId : Int, ?functionBreakpoint : Bool }>;
 	var nextStep(default,set): Pointer = Pointer.make(0,0);
+	/** The thread whose trap flag is set to run one instruction, or null: its trap ends the step, another thread's is its own. **/
+	var steppingThread : Null<Int> = null;
 	var currentStack : Array<StackRawInfo>;
 	var watches : Array<WatchPoint>;
 	var threads : Map<Int,{ id : Int, stackTop : Pointer, exception : Pointer, ?exceptionStack: Array<StackRawInfo>, ?exceptionTrap: Pointer, ?breakContext: BreakContext, name : String }>;
@@ -435,6 +437,7 @@ class Debugger {
 	function singleStep(tid,set=true) {
 		var r = getReg(tid, EFlags).toInt();
 		if( set ) r |= 256 else r &= ~256;
+		if( set ) steppingThread = tid else if( steppingThread == tid ) steppingThread = null;
 		if( DEBUG ) trace("SINGLESTEP "+set);
 		setReg(tid, EFlags, hld.Pointer.make(r,0));
 	}
@@ -574,7 +577,7 @@ class Debugger {
 			cmd = api.wait(customTimeout == null ? 1000 : Math.ceil(customTimeout * 1000));
 			if( cmd.r != Timeout && cmd.r != Handled ) DebugTrace.write("debugger", "native_wait", { result : Std.string(cmd.r), thread : cmd.tid });
 
-			if( cmd.r == Breakpoint && !onEvalCall && (jit.isCodePtr(nextStep) || onSingleStep) ) {
+			if( cmd.r == Breakpoint && !onEvalCall && cmd.tid == steppingThread && (jit.isCodePtr(nextStep) || onSingleStep) ) {
 				// On Linux, singlestep is not reset
 				cmd.r = SingleStep;
 				singleStep(cmd.tid,false);
@@ -959,8 +962,11 @@ class Debugger {
 				singleStep(tid);
 				resume();
 				var r = wait(true);
-				if( r != SingleStep || currentThread != tid )
+				if( r != SingleStep || currentThread != tid ) {
+					// another thread stopped first: this one's step is abandoned
+					if( currentThread != tid ) singleStep(tid, false);
 					break;
+				}
 				var st = makeStack(tid,false,1)[0];
 				if( isRet ) {
 					if( op == 0xC3 ) {
@@ -1345,7 +1351,9 @@ class Debugger {
 		if( stoppedThread == null )
 			throw "No thread stopped";
 		if( DEBUG ) trace("RUN " + jit.codePtrToString(getCodePos(currentThread)));
-		if( !api.resume(stoppedThread) && !processExit )
+		// a thread stepping past a breakpoint whose original byte is back runs alone, so no other thread runs through it
+		var alone = jit.isCodePtr(nextStep) && steppingThread == stoppedThread;
+		if( !(alone ? api.resumeAlone(stoppedThread) : api.resume(stoppedThread)) && !processExit )
 			throw "Could not resume "+stoppedThread;
 		stoppedThread = null;
 		watchBreak = null;
@@ -1596,7 +1604,7 @@ class Debugger {
 		breakPoints.remove(bp);
 		setAsm(bp.codePos, bp.oldByte);
 		if( nextStep == bp.codePos ) {
-			singleStep(currentThread, false);
+			if( steppingThread != null ) singleStep(steppingThread, false);
 			nextStep = Pointer.make(0, 0);
 		}
 	}

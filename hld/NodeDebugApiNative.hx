@@ -15,7 +15,7 @@ extern class Native {
 	static function debugWrite( pid : Int, ptr : String, buffer : String, size : Int ) : Bool;
 	static function debugFlush( pid : Int, ptr : String, size : Int ) : Bool;
 	static function debugWait( pid : Int, timeout : Int ) : js.node.Buffer;
-	static function debugResume( pid : Int, tid : Int ) : Bool;
+	static function debugResume( pid : Int, tid : Int, ?alone : Bool ) : Bool;
 	static function debugReadRegister( pid : Int, tid : Int, register : Register, is64 : Bool ) : String;
 	static function debugWriteRegister( pid : Int, tid : Int, register : Register, v : String, is64 : Bool ) : Bool;
 }
@@ -95,6 +95,11 @@ class NodeDebugApiNative implements Api {
 
 	public function resume( tid : Int ) : Bool {
 		return Native.debugResume(pid, tid);
+	}
+
+	public function resumeAlone( tid : Int ) : Bool {
+		// a native module that does not know the argument ignores it, and resumes every thread
+		return Native.debugResume(pid, tid, true);
 	}
 
 	public function readRegister( tid : Int, register : Register ) : Pointer {

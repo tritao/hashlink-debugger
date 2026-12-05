@@ -74,6 +74,11 @@ class HLDebugApi implements Api {
 		return debugResume(pid, tid);
 	}
 
+	public function resumeAlone( tid : Int ) : Bool {
+		// the VM's debug primitives cannot hold the other threads
+		return debugResume(pid, tid);
+	}
+
 	public function readRegister( tid : Int, register : Register ) : Pointer {
 		return debugReadRegister(pid, tid, register, is64);
 	}

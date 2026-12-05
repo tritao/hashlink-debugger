@@ -377,6 +377,15 @@ static int tracee_poll( int pid, int *thread ) {
 	return -1;
 }
 
+// Lets only `tid` go on, the other threads held, unless one has a stop to report first.
+static bool tracee_resume_alone( int pid, int tid ) {
+	if( tracee.pid != pid ) return false;
+	for( int i = 0; i < tracee.count; i++ )
+		if( tracee.threads[i].event >= 0 ) return true;
+	traced_thread *t = find_thread(tid);
+	return t != NULL && t->stopped && resume_thread(t);
+}
+
 // Lets every thread go on, unless one has a stop to report first, which the next wait reports with the threads still
 // stopped.
 static bool tracee_resume( int pid ) {
@@ -628,6 +637,16 @@ HL_API bool hl_debug_resume( int pid, int thread ) {
 #	endif
 }
 
+// Resumes only `thread`, the others held: for one instruction past a breakpoint whose original byte is back, which no
+// other thread may run through meanwhile. Elsewhere than Linux the other threads are not held yet, and go on too.
+HL_API bool hl_debug_resume_alone( int pid, int thread ) {
+#	if defined(USE_PTRACE)
+	return tracee_resume_alone(pid, thread);
+#	else
+	return hl_debug_resume(pid, thread);
+#	endif
+}
+
 #ifdef HL_WIN
 DWORD64 *GetContextReg( CONTEXT *c, int reg ) {
 	switch( reg ) {
@@ -714,5 +733,6 @@ DEFINE_PRIM(_BOOL, debug_write, _I32 _BYTES _BYTES _I32);
 DEFINE_PRIM(_BOOL, debug_flush, _I32 _BYTES _I32);
 DEFINE_PRIM(_I32, debug_wait, _I32 _REF(_I32) _I32);
 DEFINE_PRIM(_BOOL, debug_resume, _I32 _I32);
+DEFINE_PRIM(_BOOL, debug_resume_alone, _I32 _I32);
 DEFINE_PRIM(_BYTES, debug_read_register, _I32 _I32 _I32 _BOOL);
 DEFINE_PRIM(_BOOL, debug_write_register, _I32 _I32 _I32 _BYTES _BOOL);

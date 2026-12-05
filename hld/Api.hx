@@ -41,6 +41,8 @@ interface Api {
 	function flush( ptr : Pointer, size : Int ) : Bool;
 	function wait( timeout : Int ) : { r : WaitResult, tid : Int };
 	function resume( tid : Int ) : Bool;
+	/** Resumes only thread `tid`, the others held, where the platform can hold them; elsewhere as `resume`. **/
+	function resumeAlone( tid : Int ) : Bool;
 	function readRegister( tid : Int, register : Register ) : Pointer;
 	function writeRegister( tid : Int, register : Register, v : Pointer ) : Bool;
 

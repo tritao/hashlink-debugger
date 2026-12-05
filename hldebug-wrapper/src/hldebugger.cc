@@ -11,6 +11,7 @@ extern "C" {
 	bool hl_debug_flush(int pid, vbyte* addr, int size);
 	int hl_debug_wait(int pid, int* thread, int timeout);
 	bool hl_debug_resume(int pid, int thread);
+	bool hl_debug_resume_alone(int pid, int thread);
 	void* hl_debug_read_register(int pid, int thread, int reg, bool is64);
 	bool hl_debug_write_register(int pid, int thread, int reg, void* value, bool is64);
 }
@@ -119,7 +120,8 @@ Napi::Boolean debugResume(const Napi::CallbackInfo& info) {
 	Napi::Env env = info.Env();
 	int pid = info[0].As<Napi::Number>().Int32Value();
 	int tid = info[1].As<Napi::Number>().Int32Value();
-	return Napi::Boolean::New(env, hl_debug_resume(pid, tid));
+	bool alone = info.Length() > 2 && info[2].IsBoolean() && info[2].As<Napi::Boolean>().Value();
+	return Napi::Boolean::New(env, alone ? hl_debug_resume_alone(pid, tid) : hl_debug_resume(pid, tid));
 }
 
 Napi::String debugReadRegister(const Napi::CallbackInfo& info) {
