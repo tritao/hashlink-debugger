@@ -534,6 +534,8 @@ class CodeGraph {
 			}
 		case OCatch(_):
 			// nothing
+		case OStackArea(r,_):
+			write(r);
 		}
 	}
 

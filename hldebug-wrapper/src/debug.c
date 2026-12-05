@@ -186,58 +186,61 @@ static int get_reg( int r ) {
 #endif
 
 #ifdef USE_PTRACE
-static void *get_reg( int r ) {
+// Where register `r` is in the tracee: an offset into its `struct user`, or for an xmm register -offset-1 into its saved
+// FP state. Whether there is such a register is returned apart, since r15 starts `user_regs_struct` at offset 0.
+static bool get_reg( int r, void **location ) {
 		struct user_regs_struct *regs = NULL;
 		struct user *user = NULL;
 		struct user_fpregs_struct *fp = NULL;
 		if( r >= 11 && (r & 1) != 0 ) {
 			int index = (r - 11) >> 1;
-			if( index < 0 || index >= 16 ) return NULL;
-			return (void*)(-((int_val)&fp->xmm_space[index * 4])-1);
+			if( index < 0 || index >= 16 ) return false;
+			*location = (void*)(-((int_val)&fp->xmm_space[index * 4])-1);
+			return true;
 		}
 		switch( r ) {
-		case -1: return &user->u_fpstate;
+		case -1: *location = &user->u_fpstate; return true;
 #		ifdef HL_64
-		case 0: return &regs->rsp;
-		case 1: return &regs->rbp;
-		case 2: return &regs->rip;
-		case 10: return &regs->rax;
-		case 12: return &regs->rcx;
-		case 14: return &regs->rdx;
-		case 16: return &regs->rbx;
-		case 18: return &regs->rsp;
-		case 20: return &regs->rbp;
-		case 22: return &regs->rsi;
-		case 24: return &regs->rdi;
-		case 26: return &regs->r8;
-		case 28: return &regs->r9;
-		case 30: return &regs->r10;
-		case 32: return &regs->r11;
-		case 34: return &regs->r12;
-		case 36: return &regs->r13;
-		case 38: return &regs->r14;
-		case 40: return &regs->r15;
+		case 0: *location = &regs->rsp; return true;
+		case 1: *location = &regs->rbp; return true;
+		case 2: *location = &regs->rip; return true;
+		case 10: *location = &regs->rax; return true;
+		case 12: *location = &regs->rcx; return true;
+		case 14: *location = &regs->rdx; return true;
+		case 16: *location = &regs->rbx; return true;
+		case 18: *location = &regs->rsp; return true;
+		case 20: *location = &regs->rbp; return true;
+		case 22: *location = &regs->rsi; return true;
+		case 24: *location = &regs->rdi; return true;
+		case 26: *location = &regs->r8; return true;
+		case 28: *location = &regs->r9; return true;
+		case 30: *location = &regs->r10; return true;
+		case 32: *location = &regs->r11; return true;
+		case 34: *location = &regs->r12; return true;
+		case 36: *location = &regs->r13; return true;
+		case 38: *location = &regs->r14; return true;
+		case 40: *location = &regs->r15; return true;
 #		else
-		case 0: return &regs->esp;
-		case 1: return &regs->ebp;
-		case 2: return &regs->eip;
-		case 10: return &regs->eax;
-		case 12: return &regs->ecx;
-		case 14: return &regs->edx;
-		case 16: return &regs->ebx;
-		case 18: return &regs->esp;
-		case 20: return &regs->ebp;
-		case 22: return &regs->esi;
-		case 24: return &regs->edi;
+		case 0: *location = &regs->esp; return true;
+		case 1: *location = &regs->ebp; return true;
+		case 2: *location = &regs->eip; return true;
+		case 10: *location = &regs->eax; return true;
+		case 12: *location = &regs->ecx; return true;
+		case 14: *location = &regs->edx; return true;
+		case 16: *location = &regs->ebx; return true;
+		case 18: *location = &regs->esp; return true;
+		case 20: *location = &regs->ebp; return true;
+		case 22: *location = &regs->esi; return true;
+		case 24: *location = &regs->edi; return true;
 #		endif
-		case 3: return &regs->eflags;
-		case 4: return &user->u_debugreg[0];
-		case 5: return &user->u_debugreg[1];
-		case 6: return &user->u_debugreg[2];
-		case 7: return &user->u_debugreg[3];
-		case 8: return &user->u_debugreg[6];
-		case 9: return &user->u_debugreg[7];
-		default: return NULL;
+		case 3: *location = &regs->eflags; return true;
+		case 4: *location = &user->u_debugreg[0]; return true;
+		case 5: *location = &user->u_debugreg[1]; return true;
+		case 6: *location = &user->u_debugreg[2]; return true;
+		case 7: *location = &user->u_debugreg[3]; return true;
+		case 8: *location = &user->u_debugreg[6]; return true;
+		case 9: *location = &user->u_debugreg[7]; return true;
+		default: return false;
 		}
 }
 #endif
@@ -362,11 +365,12 @@ HL_API void *hl_debug_read_register( int pid, int thread, int reg, bool is64 ) {
 #	elif defined(MAC_DEBUG)
 	return mdbg_read_register(pid, thread, get_reg(reg), is64);
 #	elif defined(USE_PTRACE)
-	void *r = get_reg(reg);
-	if( r == NULL ) return NULL;
+	void *r, *fpstate;
+	if( !get_reg(reg, &r) ) return NULL;
 	if( ((int_val)r) < 0 ) {
 		// peek FP ptr
-		char *addr = (char*)ptrace(PTRACE_PEEKUSER,thread,get_reg(-1),0);
+		get_reg(-1, &fpstate);
+		char *addr = (char*)ptrace(PTRACE_PEEKUSER,thread,fpstate,0);
 		void *out = NULL;
 		hl_debug_read(pid, addr + (-((int_val)r)-1), (vbyte*)&out, sizeof(void*));
 		return out;
@@ -395,8 +399,8 @@ HL_API bool hl_debug_write_register( int pid, int thread, int reg, void *value, 
 #	elif defined(MAC_DEBUG)
 	return mdbg_write_register(pid, thread, get_reg(reg), value, is64);
 #	elif defined(USE_PTRACE)
-	void *r = get_reg(reg);
-	return r != NULL && ((int_val)r) >= 0 && ptrace(PTRACE_POKEUSER,thread,r,value) >= 0;
+	void *r;
+	return get_reg(reg, &r) && ((int_val)r) >= 0 && ptrace(PTRACE_POKEUSER,thread,r,value) >= 0;
 #	else
 	return false;
 #	endif
