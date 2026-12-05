@@ -51,6 +51,8 @@ class HLAdapter extends DebugSession {
 
 	var proc : ChildProcessObject;
 	var procExited : Bool;
+	/** Whether `proc` is the launch supervisor, whose child is the target. **/
+	var supervised : Bool;
 	var workspaceDirectory : String;
 	var classPath : Array<String>;
 	var programPath : String;
@@ -100,6 +102,7 @@ class HLAdapter extends DebugSession {
 		inst = this;
 		shouldRun = false;
 		procExited = false;
+		supervised = false;
 		hld.DebugTrace.write("adapter", "created", { pid : js.Node.process.pid });
 	}
 
@@ -439,7 +442,18 @@ class HLAdapter extends DebugSession {
 			js.Node.process.env.set('LIBHL_PATH', js.node.Path.dirname(args.hl));
 		}
 
-		proc = ChildProcess.spawn(hlPath, hlArgs, {cwd: args.cwd, env:args.env});
+		if( Sys.systemName() == "Linux" ) {
+			// The debugger traces the target with ptrace, and Node's own wait for its children takes a traced child's stops
+			// for its exit, so the debugger would miss them: the target is started by a supervisor, and is the adapter's
+			// grandchild (a descendant, which yama's ptrace_scope 1 still lets it trace).
+			var env:haxe.DynamicAccess<String> = Reflect.copy(args.env != null ? args.env : cast js.Node.process.env);
+			var electron = js.Node.process.versions.get("electron") != null;
+			var keepElectronFlag = !electron || env.exists("ELECTRON_RUN_AS_NODE");
+			if( electron ) env.set("ELECTRON_RUN_AS_NODE", "1");
+			proc = ChildProcess.spawn(js.Node.process.execPath, ["-e", LAUNCH_SUPERVISOR, keepElectronFlag ? "1" : "0", hlPath].concat(hlArgs), {cwd: args.cwd, env: env});
+			supervised = true;
+		} else
+			proc = ChildProcess.spawn(hlPath, hlArgs, {cwd: args.cwd, env:args.env});
 		debug("Start process " + hlPath + " " + hlArgs + " pid=" + proc.pid);
 		proc.stdout.setEncoding('utf8');
 		var prev = "";
@@ -497,6 +511,41 @@ class HLAdapter extends DebugSession {
 	}
 
 
+	/**
+		Runs a launched target as its own child: it spawns the command in its arguments with the same standard streams,
+		passes termination signals on, and ends as the target ended (its exit code, or killed by the same signal). The first
+		argument says whether to keep ELECTRON_RUN_AS_NODE, which only an Electron host needed to run this as Node.
+	**/
+	static final LAUNCH_SUPERVISOR = '
+		const {spawn} = require("child_process");
+		const [, keepElectronFlag, command, ...args] = process.argv;
+		if (keepElectronFlag === "0") delete process.env.ELECTRON_RUN_AS_NODE;
+		const child = spawn(command, args, {stdio: "inherit"});
+		const forwarded = ["SIGTERM", "SIGINT", "SIGHUP"];
+		for (const signal of forwarded) process.on(signal, () => child.kill(signal));
+		child.on("error", error => {
+			console.error(`Could not start $${command} ($${error.message})`);
+			process.exit(127);
+		});
+		child.on("exit", (code, signal) => {
+			if (signal == null) process.exit(code);
+			for (const forwardedSignal of forwarded) process.removeAllListeners(forwardedSignal);
+			process.kill(process.pid, signal);
+		});
+	';
+
+	/** The parent of process `pid`, from its /proc stat ("pid (comm) state ppid ..."), or -1. **/
+	static function parentOf( pid : Int ) : Int {
+		try {
+			var stat : String = js.node.Fs.readFileSync('/proc/$pid/stat', "utf8");
+			var fields = stat.substr(stat.lastIndexOf(")") + 2).split(" ");
+			var parent = Std.parseInt(fields[1]);
+			return parent == null ? -1 : parent;
+		} catch( e : Dynamic ) {
+			return -1;
+		}
+	}
+
 	function startDebug( program : String, port : Int, onError : String -> Void, matchProcess = false ) {
 		dbg = new hld.Debugger();
 		dbg.onDebugMappingsChanged = function() {
@@ -538,7 +587,8 @@ class HLAdapter extends DebugSession {
 
 			if( dbg == null ) return;
 			var pid = @:privateAccess dbg.jit.pid;
-			if( matchProcess && proc != null && pid != proc.pid ) {
+			var launched = proc == null ? -1 : supervised ? parentOf(pid) : pid;
+			if( matchProcess && proc != null && launched != proc.pid ) {
 				@:privateAccess dbg.close();
 				onError("The debug port belongs to a different process");
 				return;

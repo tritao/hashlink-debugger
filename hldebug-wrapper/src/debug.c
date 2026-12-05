@@ -26,7 +26,8 @@
 #	include <sys/user.h>
 #	include <signal.h>
 #	include <errno.h>
-#	include <unistd.h> // usleep, pread, pwrite
+#	include <unistd.h> // pread, pwrite
+#	include <time.h>
 #	include <fcntl.h>
 #	include <stdio.h>
 #	define USE_PTRACE
@@ -68,42 +69,75 @@ static void CleanHandles() {
 #endif
 
 #ifdef USE_PTRACE
-// The tracee's memory, through /proc/<pid>/mem: its tracer may read and write it (code pages included) whichever of its
-// threads is stopped, where PTRACE_PEEKDATA and PTRACE_POKEDATA need the thread they name to be. One descriptor is kept for
-// the process being debugged.
-static int mem_fd = -1, mem_pid = -1;
+// The process being debugged. Its memory is read and written through /proc/<pid>/mem: a tracer may use it (code pages
+// included) whichever of its threads is stopped, where PTRACE_PEEKDATA and PTRACE_POKEDATA need the thread they name to
+// be. `child` says whether this process is its parent, which decides who collects its exit status.
+static struct {
+	int pid;
+	int mem;
+	bool child;
+} tracee = { -1, -1, false };
 
-static int process_memory( int pid ) {
-	if( mem_pid != pid ) {
-		char path[64];
-		if( mem_fd >= 0 ) close(mem_fd);
-		snprintf(path, sizeof(path), "/proc/%d/mem", pid);
-		mem_fd = open(path, O_RDWR | O_CLOEXEC);
-		mem_pid = mem_fd >= 0 ? pid : -1;
-	}
-	return mem_fd;
-}
-
-// Whether this process started `pid`, read from its /proc stat (a zombie keeps one): "pid (comm) state ppid ...".
-static bool is_parent_of( int pid ) {
+// The parent of `pid`, from its /proc stat (a zombie keeps one): "pid (comm) state ppid ...".
+static int parent_of( int pid ) {
 	char path[64], buf[512];
 	snprintf(path, sizeof(path), "/proc/%d/stat", pid);
 	int fd = open(path, O_RDONLY | O_CLOEXEC);
-	if( fd < 0 ) return false;
+	if( fd < 0 ) return -1;
 	ssize_t n = read(fd, buf, sizeof(buf) - 1);
 	close(fd);
-	if( n <= 0 ) return false;
+	if( n <= 0 ) return -1;
 	buf[n] = 0;
 	char *end = strrchr(buf, ')');
-	int ppid = 0;
-	return end != NULL && sscanf(end + 1, " %*c %d", &ppid) == 1 && ppid == getpid();
+	int ppid = -1;
+	if( end == NULL || sscanf(end + 1, " %*c %d", &ppid) != 1 ) return -1;
+	return ppid;
 }
 
-static void close_process_memory( int pid ) {
-	if( mem_fd < 0 || mem_pid != pid ) return;
-	close(mem_fd);
-	mem_fd = -1;
-	mem_pid = -1;
+static void forget_tracee() {
+	if( tracee.mem >= 0 ) close(tracee.mem);
+	tracee.pid = -1;
+	tracee.mem = -1;
+	tracee.child = false;
+}
+
+static int process_memory( int pid ) {
+	return tracee.pid == pid ? tracee.mem : -1;
+}
+
+static long elapsed_ms( struct timespec *since ) {
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (now.tv_sec - since->tv_sec) * 1000 + (now.tv_nsec - since->tv_nsec) / 1000000;
+}
+
+// One look at the tracee's state: what hl_debug_wait returns, -1 when nothing happened. An exit is looked at with WNOWAIT
+// and collected only by a tracer that is not the parent, which is what lets the parent hear of it; a parent leaves the
+// status to its own wait for its child. (A parent's own waits see the stops too: the VS Code adapter, whose Node waits
+// for its children, starts its target through a supervisor so that it is not the parent.)
+static int poll_tracee( int pid, int *thread ) {
+	siginfo_t info;
+	info.si_pid = 0;
+	*thread = pid;
+	if( waitid(P_PID, pid, &info, WEXITED | WSTOPPED | WNOHANG | WNOWAIT) == -1 )
+		return errno == ECHILD ? 0 : -1;
+	if( info.si_pid != pid )
+		return -1;
+	if( info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED ) {
+		int status;
+		if( !(tracee.pid == pid && tracee.child) ) waitpid(pid, &status, WNOHANG);
+		return 0;
+	}
+	int status;
+	if( waitpid(pid, &status, WNOHANG) != pid || !WIFSTOPPED(status) )
+		return -1;
+	int sig = WSTOPSIG(status);
+	if( sig == SIGSTOP || sig == SIGTRAP )
+		return 1;
+	if( sig == SIGSEGV )
+		return 3;
+	// a signal for the program itself: delivered, and it goes on
+	return ptrace(PTRACE_CONT, pid, 0, (void*)(int_val)sig) >= 0 ? 4 : 3;
 }
 #endif
 
@@ -114,8 +148,15 @@ HL_API bool hl_debug_start( int pid ) {
 #	elif defined(MAC_DEBUG)
 	return mdbg_session_attach(pid);
 #	elif defined(USE_PTRACE)
-	close_process_memory(mem_pid); // a process ended without a stop, whose pid may now be this one's
-	return ptrace(PTRACE_ATTACH,pid,0,0) >= 0;
+	forget_tracee(); // a process ended without a stop, whose pid may now be this one's
+	if( ptrace(PTRACE_ATTACH,pid,0,0) < 0 )
+		return false;
+	char path[64];
+	snprintf(path, sizeof(path), "/proc/%d/mem", pid);
+	tracee.pid = pid;
+	tracee.mem = open(path, O_RDWR | O_CLOEXEC);
+	tracee.child = parent_of(pid) == getpid();
+	return true;
 #	else
 	return false;
 #	endif
@@ -130,7 +171,7 @@ HL_API bool hl_debug_stop( int pid ) {
 #	elif defined(MAC_DEBUG)
 	return mdbg_session_detach(pid);
 #	elif defined(USE_PTRACE)
-	close_process_memory(pid);
+	if( tracee.pid == pid ) forget_tracee();
 	kill(pid, SIGTRAP); // DETACH needs ptrace-stop
 	return ptrace(PTRACE_DETACH,pid,0,0) >= 0;
 #	else
@@ -319,48 +360,17 @@ HL_API int hl_debug_wait( int pid, int *thread, int timeout ) {
 #	elif defined(MAC_DEBUG)
 	return mdbg_session_wait(pid, thread, timeout);
 #	elif defined(USE_PTRACE)
-	int status;
-	// *** HACK ***
-	// usleep here is needed for a good result.
-	// Without it, waitpid can miss many stop event;
-	// With it, and more we wait, less we miss stop event.
-	usleep(100 * 1000);
-	// An exit is looked at without collecting it: the debugger that started the process (an adapter is its parent) must
-	// leave the status to whoever waits for its child. A tracer that is not the parent collects it, which is what lets the
-	// parent hear of the exit.
-	siginfo_t info;
-	info.si_pid = 0;
-	if( waitid(P_PID, pid, &info, WEXITED | WSTOPPED | WNOHANG | WNOWAIT) == -1 ) {
-		*thread = pid;
-		return errno == ECHILD ? 0 : -1;
+	// ptrace reports only through waitpid, which takes no timeout, and waiting on SIGCHLD would contend with the host's own
+	// child handling (Node's): the tracee is looked at every millisecond until the timeout.
+	struct timespec since;
+	clock_gettime(CLOCK_MONOTONIC, &since);
+	while( true ) {
+		int r = poll_tracee(pid, thread);
+		if( r != -1 || elapsed_ms(&since) >= timeout )
+			return r;
+		struct timespec pause = { 0, 1000000 };
+		nanosleep(&pause, NULL);
 	}
-	if( info.si_pid == pid && (info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) ) {
-		if( !is_parent_of(pid) ) waitpid(pid, &status, WNOHANG);
-		*thread = pid;
-		return 0;
-	}
-	int ret = waitpid(pid, &status, WNOHANG);
-	if( ret == -1 && errno == ECHILD ) {
-		*thread = pid;
-		return 0;
-	}
-	*thread = ret;
-	if( ret <= 0 )
-		return -1;
-	if( WIFEXITED(status) )
-		return 0;
-	if( WIFSTOPPED(status) ) {
-		int sig = WSTOPSIG(status);
-		if( sig == SIGSTOP || sig == SIGTRAP )
-			return 1;
-		if( sig == SIGSEGV )
-			return 3;
-		// other signals such as SIGCHLD, ignore and continue
-		if( ptrace(PTRACE_CONT,pid,0,0) >= 0 )
-			return 4;
-		return 3;
-	}
-	return 4;
 #	else
 	return 0;
 #	endif
